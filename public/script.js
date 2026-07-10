@@ -12,7 +12,6 @@ const estado = document.getElementById("estado");
 const lblLuz = document.getElementById("lblLuz");
 const lblCampo = document.getElementById("lblCampo");
 const lblSemaforo = document.getElementById("lblSemaforo");
-const lblBuzzer = document.getElementById("lblBuzzer");
 const historial = document.getElementById("historial");
 const totalMsgs = document.getElementById("totalMsgs");
 const ultimoMsg = document.getElementById("ultimoMsg");
