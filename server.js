@@ -1,7 +1,7 @@
 const express = require('express');
 const cors = require('cors');
 const path = require('path');
-const http = require('http'); // ← NUEVO: Para crear servidor HTTP
+const http = require('http');
 const mqtt = require('mqtt');
 const WebSocket = require('ws');
 const { createClient } = require('@supabase/supabase-js');
@@ -10,7 +10,7 @@ const { createClient } = require('@supabase/supabase-js');
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-// ================= SUPABASE CONFIGURATION =================
+// ================= SUPABASE =================
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_KEY = process.env.SUPABASE_KEY;
 
@@ -19,23 +19,21 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
     process.exit(1);
 }
 
-// Crear cliente de Supabase
 const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
 
-// ================= CREAR SERVIDOR HTTP =================
-const server = http.createServer(app); // ← NUEVO: Servidor HTTP unificado
+// ================= SERVIDOR HTTP =================
+const server = http.createServer(app);
 
-// ================= WEB SOCKET EN MISMO PUERTO =================
+// ================= WEB SOCKET =================
 const wss = new WebSocket.Server({ 
     server,
-    path: '/ws' // ← NUEVO: Ruta para WebSocket
+    path: '/ws' 
 });
 
 wss.on('connection', async (ws) => {
     console.log('🔌 Cliente WebSocket conectado');
     
     try {
-        // Obtener últimos 50 mensajes desde Supabase
         const { data, error } = await supabase
             .from('mensajes')
             .select('*')
@@ -44,10 +42,9 @@ wss.on('connection', async (ws) => {
         
         if (error) throw error;
         
-        // Enviar historial al cliente
         ws.send(JSON.stringify({
             type: 'historial',
-            data: data.reverse() // Revertir para mostrar más antiguos primero
+            data: data.reverse()
         }));
         
         console.log(`📜 Historial enviado: ${data.length} mensajes`);
@@ -60,7 +57,7 @@ wss.on('connection', async (ws) => {
     }
 });
 
-// ================= MQTT CLIENT =================
+// ================= MQTT =================
 const mqttOptions = {
     username: 'Martin',
     password: 'cafecafe08',
@@ -76,7 +73,6 @@ const mqttClient = mqtt.connect(
     mqttOptions
 );
 
-// ================= FUNCIONES MQTT =================
 mqttClient.on('connect', () => {
     console.log('✅ Conectado al broker MQTT');
     
@@ -96,9 +92,8 @@ mqttClient.on('message', async (topic, message) => {
     const dato = message.toString();
     console.log(`📨 [${topic}] → ${dato}`);
     
-    // Guardar en Supabase
     try {
-        const { data, error } = await supabase
+        const { error } = await supabase
             .from('mensajes')
             .insert([{ 
                 topic: topic, 
@@ -115,17 +110,14 @@ mqttClient.on('message', async (topic, message) => {
         console.error('❌ Error al guardar en Supabase:', err);
     }
     
-    // Enviar a todos los clientes WebSocket conectados
-    const mensajeData = {
-        type: 'nuevo_mensaje',
-        topic: topic,
-        mensaje: dato,
-        timestamp: new Date().toISOString()
-    };
-    
     wss.clients.forEach((client) => {
         if (client.readyState === WebSocket.OPEN) {
-            client.send(JSON.stringify(mensajeData));
+            client.send(JSON.stringify({
+                type: 'nuevo_mensaje',
+                topic: topic,
+                mensaje: dato,
+                timestamp: new Date().toISOString()
+            }));
         }
     });
 });
@@ -134,25 +126,18 @@ mqttClient.on('error', (err) => {
     console.error('❌ Error MQTT:', err);
 });
 
-mqttClient.on('offline', () => {
-    console.log('⚠️ MQTT offline');
-});
-
-mqttClient.on('reconnect', () => {
-    console.log('🔄 Reconnectando MQTT...');
-});
-
 // ================= MIDDLEWARE =================
 app.use(cors());
 app.use(express.json());
-app.use(express.static('public'));
 
-// ================= API REST =================
+// ================= RUTAS API =================
+// ⚠️ TODAS LAS RUTAS API VAN ANTES DE static()
 
-// Obtener historial completo
+// 🔥 RUTA PRINCIPAL - Obtener historial
 app.get('/api/historial', async (req, res) => {
     try {
         const limit = parseInt(req.query.limit) || 100;
+        console.log(`📊 Solicitando historial (limit: ${limit})`);
         
         const { data, error } = await supabase
             .from('mensajes')
@@ -160,12 +145,28 @@ app.get('/api/historial', async (req, res) => {
             .order('timestamp', { ascending: false })
             .limit(limit);
         
-        if (error) throw error;
+        if (error) {
+            console.error('❌ Error en Supabase:', error);
+            return res.status(500).json({ 
+                error: 'Error en la base de datos',
+                details: error.message 
+            });
+        }
         
+        if (!data || data.length === 0) {
+            console.log('📭 Tabla vacía - sin mensajes');
+            return res.json([]);
+        }
+        
+        console.log(`📜 Historial enviado: ${data.length} mensajes`);
         res.json(data.reverse());
+        
     } catch (err) {
-        console.error('Error en /api/historial:', err);
-        res.status(500).json({ error: err.message });
+        console.error('❌ Error en /api/historial:', err);
+        res.status(500).json({ 
+            error: 'Error interno del servidor',
+            details: err.message 
+        });
     }
 });
 
@@ -261,16 +262,22 @@ app.get('/api/ultimo-estado', async (req, res) => {
     }
 });
 
-// ================= HEALTH CHECK =================
+// Health check
 app.get('/health', (req, res) => {
     res.json({
         status: 'OK',
         uptime: process.uptime(),
-        timestamp: new Date().toISOString()
+        timestamp: new Date().toISOString(),
+        mqtt: mqttClient.connected ? 'Conectado' : 'Desconectado',
+        websocket: wss.clients.size + ' clientes'
     });
 });
 
-// ================= INICIAR SERVIDOR UNIFICADO =================
+// ================= SERVIDOR ARCHIVOS ESTÁTICOS =================
+// ⚠️ static() DEBE IR AL FINAL, DESPUÉS DE TODAS LAS RUTAS
+app.use(express.static('public'));
+
+// ================= INICIAR SERVIDOR =================
 server.listen(PORT, () => {
     console.log(`\n🚀 Servidor corriendo en http://localhost:${PORT}`);
     console.log(`📡 WebSocket en ws://localhost:${PORT}/ws`);
