@@ -2,26 +2,20 @@ const express = require('express');
 const cors = require('cors');
 const path = require('path');
 const mqtt = require('mqtt');
-const sqlite3 = require('sqlite3').verbose();
 const WebSocket = require('ws');
+const { createClient } = require('@supabase/supabase-js');
 
 // ================= CONFIGURACIÓN =================
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-// ================= BASE DE DATOS =================
-const db = new sqlite3.Database('./database/historial.db');
+// ================= SUPABASE CONFIGURATION =================
+// Obtener variables de entorno (Railway las configura automáticamente)
+const SUPABASE_URL = process.env.SUPABASE_URL;
+const SUPABASE_KEY = process.env.SUPABASE_KEY;
 
-// Crear tabla si no existe
-db.run(`
-  CREATE TABLE IF NOT EXISTS mensajes (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
-    topic TEXT NOT NULL,
-    mensaje TEXT NOT NULL,
-    ip TEXT
-  )
-`);
+// Crear cliente de Supabase
+const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
 
 // ================= MQTT CLIENT =================
 const mqttOptions = {
@@ -42,21 +36,33 @@ const mqttClient = mqtt.connect(
 // ================= WEB SOCKET (para tiempo real) =================
 const wss = new WebSocket.Server({ port: 8080 });
 
-wss.on('connection', (ws) => {
-  console.log('Cliente WebSocket conectado');
+wss.on('connection', async (ws) => {
+  console.log('🔌 Cliente WebSocket conectado');
   
-  // Enviar último historial al conectarse
-  db.all(
-    'SELECT * FROM mensajes ORDER BY timestamp DESC LIMIT 50',
-    (err, rows) => {
-      if (!err && rows) {
-        ws.send(JSON.stringify({
-          type: 'historial',
-          data: rows.reverse()
-        }));
-      }
-    }
-  );
+  try {
+    // Obtener últimos 50 mensajes desde Supabase
+    const { data, error } = await supabase
+      .from('mensajes')
+      .select('*')
+      .order('timestamp', { ascending: false })
+      .limit(50);
+    
+    if (error) throw error;
+    
+    // Enviar historial al cliente
+    ws.send(JSON.stringify({
+      type: 'historial',
+      data: data.reverse() // Revertir para mostrar más antiguos primero
+    }));
+    
+    console.log(`📜 Historial enviado: ${data.length} mensajes`);
+  } catch (err) {
+    console.error('❌ Error al cargar historial:', err);
+    ws.send(JSON.stringify({
+      type: 'error',
+      mensaje: 'Error al cargar el historial'
+    }));
+  }
 });
 
 // ================= FUNCIONES MQTT =================
@@ -76,16 +82,30 @@ mqttClient.on('connect', () => {
   });
 });
 
-mqttClient.on('message', (topic, message) => {
+mqttClient.on('message', async (topic, message) => {
   const dato = message.toString();
   console.log(`📨 [${topic}] → ${dato}`);
   
-  // Guardar en base de datos
-  const stmt = db.prepare(
-    'INSERT INTO mensajes (topic, mensaje) VALUES (?, ?)'
-  );
-  stmt.run(topic, dato);
-  stmt.finalize();
+  // 🔄 CAMBIO: Guardar en Supabase en lugar de SQLite
+  try {
+    const { data, error } = await supabase
+      .from('mensajes')
+      .insert([
+        { 
+          topic: topic, 
+          mensaje: dato,
+          timestamp: new Date().toISOString()
+        }
+      ]);
+    
+    if (error) {
+      console.error('❌ Error al guardar en Supabase:', error);
+    } else {
+      console.log('💾 Mensaje guardado en Supabase');
+    }
+  } catch (err) {
+    console.error('❌ Error al guardar en Supabase:', err);
+  }
   
   // Enviar a clientes WebSocket
   wss.clients.forEach((client) => {
@@ -104,83 +124,162 @@ mqttClient.on('error', (err) => {
   console.error('❌ Error MQTT:', err);
 });
 
-// ================= API REST =================
+mqttClient.on('offline', () => {
+  console.log('⚠️ MQTT offline');
+});
+
+mqttClient.on('reconnect', () => {
+  console.log('🔄 Reconnectando MQTT...');
+});
+
+// ================= MIDDLEWARE =================
 app.use(cors());
 app.use(express.json());
 app.use(express.static('public'));
 
+// ================= API REST (ACTUALIZADA) =================
+
 // Obtener historial completo
-app.get('/api/historial', (req, res) => {
-  const limit = req.query.limit || 100;
-  db.all(
-    'SELECT * FROM mensajes ORDER BY timestamp DESC LIMIT ?',
-    [limit],
-    (err, rows) => {
-      if (err) {
-        res.status(500).json({ error: err.message });
-        return;
-      }
-      res.json(rows.reverse());
-    }
-  );
+app.get('/api/historial', async (req, res) => {
+  try {
+    const limit = parseInt(req.query.limit) || 100;
+    
+    const { data, error } = await supabase
+      .from('mensajes')
+      .select('*')
+      .order('timestamp', { ascending: false })
+      .limit(limit);
+    
+    if (error) throw error;
+    
+    res.json(data.reverse());
+  } catch (err) {
+    console.error('Error en /api/historial:', err);
+    res.status(500).json({ error: err.message });
+  }
 });
 
 // Obtener mensajes por tópico
-app.get('/api/historial/:topic', (req, res) => {
-  const { topic } = req.params;
-  const limit = req.query.limit || 50;
-  
-  db.all(
-    'SELECT * FROM mensajes WHERE topic = ? ORDER BY timestamp DESC LIMIT ?',
-    [topic, limit],
-    (err, rows) => {
-      if (err) {
-        res.status(500).json({ error: err.message });
-        return;
-      }
-      res.json(rows.reverse());
-    }
-  );
+app.get('/api/historial/:topic', async (req, res) => {
+  try {
+    const { topic } = req.params;
+    const limit = parseInt(req.query.limit) || 50;
+    
+    const { data, error } = await supabase
+      .from('mensajes')
+      .select('*')
+      .eq('topic', topic)
+      .order('timestamp', { ascending: false })
+      .limit(limit);
+    
+    if (error) throw error;
+    
+    res.json(data.reverse());
+  } catch (err) {
+    console.error('Error en /api/historial/:topic:', err);
+    res.status(500).json({ error: err.message });
+  }
 });
 
 // Obtener estadísticas
-app.get('/api/estadisticas', (req, res) => {
-  db.get(`
-    SELECT 
-      COUNT(*) as total,
-      COUNT(DISTINCT topic) as topics,
-      MAX(timestamp) as ultimo_mensaje
-    FROM mensajes
-  `, (err, row) => {
-    if (err) {
-      res.status(500).json({ error: err.message });
-      return;
-    }
-    res.json(row);
-  });
+app.get('/api/estadisticas', async (req, res) => {
+  try {
+    // Obtener todos los mensajes para calcular estadísticas
+    const { data, error } = await supabase
+      .from('mensajes')
+      .select('*')
+      .order('timestamp', { ascending: false });
+    
+    if (error) throw error;
+    
+    // Calcular estadísticas
+    const total = data.length;
+    const topics = new Set(data.map(d => d.topic));
+    const ultimoMensaje = data.length > 0 ? data[0].timestamp : null;
+    
+    // Contar mensajes por tópico
+    const porTopic = {};
+    data.forEach(d => {
+      porTopic[d.topic] = (porTopic[d.topic] || 0) + 1;
+    });
+    
+    res.json({
+      total,
+      topics: topics.size,
+      ultimo_mensaje: ultimoMensaje,
+      por_topic: porTopic
+    });
+  } catch (err) {
+    console.error('Error en /api/estadisticas:', err);
+    res.status(500).json({ error: err.message });
+  }
 });
 
-// Limpiar historial (opcional, con autenticación)
-app.delete('/api/historial', (req, res) => {
-  db.run('DELETE FROM mensajes', (err) => {
-    if (err) {
-      res.status(500).json({ error: err.message });
-      return;
-    }
-    res.json({ message: 'Historial limpiado' });
+// Limpiar historial (con confirmación)
+app.delete('/api/historial', async (req, res) => {
+  try {
+    // Eliminar todos los registros de la tabla
+    const { error } = await supabase
+      .from('mensajes')
+      .delete()
+      .neq('id', 0); // Elimina todos los registros
+    
+    if (error) throw error;
+    
+    res.json({ 
+      message: 'Historial limpiado exitosamente',
+      timestamp: new Date().toISOString()
+    });
+  } catch (err) {
+    console.error('Error en DELETE /api/historial:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 🔥 NUEVO: Obtener último estado del semáforo
+app.get('/api/ultimo-estado', async (req, res) => {
+  try {
+    const { data, error } = await supabase
+      .from('mensajes')
+      .select('*')
+      .eq('topic', 'SEMAFORO/ESTADO')
+      .order('timestamp', { ascending: false })
+      .limit(1);
+    
+    if (error) throw error;
+    
+    res.json(data.length > 0 ? data[0] : null);
+  } catch (err) {
+    console.error('Error en /api/ultimo-estado:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ================= HEALTH CHECK =================
+app.get('/health', (req, res) => {
+  res.json({
+    status: 'OK',
+    uptime: process.uptime(),
+    timestamp: new Date().toISOString()
   });
 });
 
 // ================= INICIAR SERVIDOR =================
 app.listen(PORT, () => {
-  console.log(`🚀 Servidor corriendo en http://localhost:${PORT}`);
+  console.log(`\n🚀 Servidor corriendo en http://localhost:${PORT}`);
   console.log(`📡 WebSocket en ws://localhost:8080`);
+  console.log(`🗄️  Base de datos: Supabase (${SUPABASE_URL})\n`);
 });
 
-// Cerrar conexiones al finalizar
+// ================= MANEJO DE CIERRE =================
 process.on('SIGINT', () => {
   console.log('\n🔴 Cerrando conexiones...');
   mqttClient.end();
-  db.close();
+  process.exit();
+});
+
+process.on('SIGTERM', () => {
+  console.log('\n🔴 Terminando proceso...');
+  mqttClient.end();
   process.exit();
 });
