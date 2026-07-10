@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Semáforo MQTT - Panel de Control</title>
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <div class="contenedor">
+        <h1>🚦 Control Semáforo</h1>
+        
+        <div class="panel">
+            <div id="estado" class="conectado">🟢 Conectado</div>
+            
+            <p><strong>🌡️ Luz:</strong> <span id="lblLuz">Esperando...</span></p>
+            <p><strong>🧲 Campo Magnético:</strong> <span id="lblCampo">Esperando...</span></p>
+            <p><strong>🚥 Semáforo:</strong> <span id="lblSemaforo">Esperando...</span></p>
+            <p><strong>🔊 Buzzer:</strong> <span id="lblBuzzer">Esperando...</span></p>
+        </div>
+        
+        <div class="panel-estadisticas">
+            <h3>📊 Estadísticas</h3>
+            <p><strong>Total mensajes:</strong> <span id="totalMsgs">0</span></p>
+            <p><strong>Último mensaje:</strong> <span id="ultimoMsg">-</span></p>
+        </div>
+        
+        <div class="historial">
+            <h3>📜 Historial de mensajes</h3>
+            <div id="historial"></div>
+        </div>
+        
+        <button id="btnLimpiar" onclick="limpiarHistorial()">🗑️ Limpiar Historial</button>
+    </div>
+    
+    <script>
+        // ================= CONEXIÓN WEBSOCKET =================
+        const ws = new WebSocket('ws://localhost:8080');
+        let historialCompleto = [];
+        let ultimoEstado = {};
+        
+        ws.onopen = () => {
+            document.getElementById('estado').innerHTML = '🟢 Conectado';
+            document.getElementById('estado').className = 'conectado';
+        };
+        
+        ws.onclose = () => {
+            document.getElementById('estado').innerHTML = '🔴 Desconectado';
+            document.getElementById('estado').className = 'desconectado';
+        };
+        
+        ws.onmessage = (event) => {
+            const data = JSON.parse(event.data);
+            
+            if (data.type === 'historial') {
+                // Cargar historial completo
+                historialCompleto = data.data;
+                mostrarHistorial(historialCompleto);
+                actualizarEstadisticas(historialCompleto);
+            } else if (data.type === 'nuevo_mensaje') {
+                // Agregar nuevo mensaje
+                historialCompleto.push(data);
+                mostrarHistorial(historialCompleto);
+                actualizarEstadisticas(historialCompleto);
+                actualizarPanel(data);
+            }
+        };
+        
+        // ================= FUNCIONES =================
+        function mostrarHistorial(mensajes) {
+            const contenedor = document.getElementById('historial');
+            const ultimos = mensajes.slice(-50); // Mostrar últimos 50
+            
+            contenedor.innerHTML = ultimos.reverse().map(msg => {
+                const hora = new Date(msg.timestamp).toLocaleTimeString();
+                return `<p><b>${hora}</b> | ${msg.topic} → ${msg.mensaje}</p>`;
+            }).join('');
+        }
+        
+        function actualizarEstadisticas(mensajes) {
+            document.getElementById('totalMsgs').textContent = mensajes.length;
+            if (mensajes.length > 0) {
+                const ultimo = mensajes[mensajes.length - 1];
+                document.getElementById('ultimoMsg').textContent = 
+                    `${ultimo.topic} → ${ultimo.mensaje}`;
+            }
+        }
+        
+        function actualizarPanel(data) {
+            const { topic, mensaje } = data;
+            
+            switch(topic) {
+                case 'SEMAFORO/LUZ':
+                    document.getElementById('lblLuz').textContent = 
+                        mensaje === 'LUZ' ? '☀️ Hay luz' : '🌙 Oscuridad';
+                    break;
+                case 'SEMAFORO/CAMPO':
+                    document.getElementById('lblCampo').textContent = 
+                        mensaje === 'DETECTADO' ? '🧲 Detectado' : 'Sin detectar';
+                    break;
+                case 'SEMAFORO/ESTADO':
+                    const emojis = { 'ROJO': '🔴', 'AMARILLO': '🟡', 'VERDE': '🟢' };
+                    document.getElementById('lblSemaforo').textContent = 
+                        `${emojis[mensaje] || ''} ${mensaje}`;
+                    break;
+            }
+        }
+        
+        async function limpiarHistorial() {
+            if (confirm('¿Eliminar todo el historial?')) {
+                try {
+                    const response = await fetch('/api/historial', { method: 'DELETE' });
+                    if (response.ok) {
+                        historialCompleto = [];
+                        mostrarHistorial([]);
+                        actualizarEstadisticas([]);
+                        alert('Historial limpiado');
+                    }
+                } catch (error) {
+                    console.error('Error:', error);
+                }
+            }
+        }
+    </script>
+</body>
+</html>
